@@ -89,11 +89,13 @@
 <script>
 (function () {
   var API_BASE = "https://azdhfcmvbiprgzjzwecz.supabase.co/functions/v1/prayer";
-  var MOVEMENTS = ["centering", "worship", "word", "intercession", "listen", "close"];
-  var LABELS = { centering: "Centering", worship: "Worship & Thanksgiving", word: "The Word",
-                 intercession: "Intercession", listen: "Listen", close: "Close" };
-  var S = { ctx: null, mi: 0, cardIndex: 0, history: [], cardsPrayed: [], busy: false, closed: false,
-            startAt: 0, targetMin: 30 };
+  // Five movements since 2026-11-08: Worship & Thanksgiving folded away with the prompt trim.
+  var MOVEMENTS = ["centering", "word", "intercession", "listen", "close"];
+  var LABELS = { centering: "Centering", word: "The Word", intercession: "Intercession", listen: "Listen", close: "Close" };
+  // mi/cardIndex are the LOGICAL position: what the next request is about. The header shows
+  // S.shown, the position of the clip the voice is speaking, so it never runs ahead of the voice.
+  var S = { ctx: null, mi: 0, cardIndex: 0, shown: null, history: [], cardsPrayed: [], busy: false, busyAt: 0,
+            pending: "", seq: 0, closed: false, startAt: 0, targetMin: 30 };
   var rec = null, chunks = [], stream = null, lastBlob = null, wakeLock = null;
   var player = new Audio();
   var audioQueue = [], playing = false;
@@ -101,12 +103,14 @@
   player.addEventListener("error", function () { playing = false; playNext(); });
   function playNext() {
     if (playing) return;
-    var b = audioQueue.shift();
-    if (!b) return;
+    var clip = audioQueue.shift();
+    if (!clip) return;
     playing = true;
-    player.src = "data:audio/mp3;base64," + b;
+    renderHeader(clip.at); // the header changes when the voice does, not when the reply lands
+    player.src = "data:audio/mp3;base64," + clip.b64;
     player.play().catch(function () { playing = false; });
   }
+  function skipClip() { player.pause(); playing = false; playNext(); }
 
   function $(id) { return document.getElementById(id); }
   function show(id) {
@@ -131,11 +135,15 @@
     p.textContent = text;
     g.appendChild(p); g.scrollTop = g.scrollHeight;
   }
-  function refreshHeader() {
-    $("movement").textContent = LABELS[movement()];
+  function position() { return { mi: S.mi, cardIndex: S.cardIndex }; }
+  function shownIsCurrent() { return !!S.shown && S.shown.mi === S.mi && S.shown.cardIndex === S.cardIndex; }
+  function renderHeader(at) {
+    S.shown = at;
+    var m = MOVEMENTS[at.mi];
+    $("movement").textContent = LABELS[m] || "";
     var c = "";
-    if (movement() === "intercession" && S.ctx.cards[S.cardIndex]) {
-      c = S.ctx.cards[S.cardIndex].title + "  (" + (S.cardIndex + 1) + "/" + S.ctx.cards.length + ")";
+    if (m === "intercession" && S.ctx.cards[at.cardIndex]) {
+      c = S.ctx.cards[at.cardIndex].title + "  (" + (at.cardIndex + 1) + "/" + S.ctx.cards.length + ")";
     }
     $("cardname").textContent = c;
   }
@@ -152,27 +160,32 @@
     });
   }
 
-  function playAudio(b64) {
-    if (!b64) return;
-    audioQueue.push(b64);
+  function playAudio(b64, at) {
+    if (!b64) { renderHeader(at); return; }
+    audioQueue.push({ b64: b64, at: at });
     playNext();
   }
 
   function guide(event) {
-    S.busy = true; status("Thinking");
+    var at = position(), seq = ++S.seq;
+    S.busy = true; S.busyAt = Date.now(); S.pending = event; status("Thinking");
     return api("/api/guide", {
-      ctx: S.ctx, movement: movement(), cardIndex: S.cardIndex, event: event, history: S.history,
+      ctx: S.ctx, movement: MOVEMENTS[at.mi], cardIndex: at.cardIndex, event: event, history: S.history,
       elapsedMinutes: S.startAt ? Math.round((Date.now() - S.startAt) / 6000) / 10 : null,
       targetMinutes: S.targetMin,
     })
       .then(function (res) {
-        S.history.push({ role: "guide", text: res.text, movement: movement() });
+        if (seq !== S.seq) return; // Blake moved on while this was in flight; the reply is stale
+        S.history.push({ role: "guide", text: res.text, movement: MOVEMENTS[at.mi] });
         addText(null, res.text);
-        playAudio(res.audio);
-        S.busy = false; status("");
+        playAudio(res.audio, at);
+        S.busy = false; S.pending = ""; status("");
         if (res.advance) handleAdvance(res.advance);
       })
-      .catch(function (e) { S.busy = false; status(""); toast("Guide error: " + e.message + " — tap Move on to retry"); });
+      .catch(function (e) {
+        if (seq !== S.seq) return;
+        S.busy = false; S.pending = ""; status(""); toast("Guide error: " + e.message + " — tap Move on to retry");
+      });
   }
 
   // Guided pacing: the guide signals advancement; the bridge audio plays while
@@ -183,16 +196,13 @@
       var card = S.ctx.cards[S.cardIndex];
       if (card && S.cardsPrayed.indexOf(card.id) < 0) S.cardsPrayed.push(card.id);
       if (kind === "card" && S.cardIndex + 1 < S.ctx.cards.length) {
-        S.cardIndex++; refreshHeader();
+        S.cardIndex++;
         return guide("open_card");
       }
     }
-    S.mi++; refreshHeader();
-    if (movement() === "intercession") {
-      S.cardIndex = 0; refreshHeader();
-      return guide("open_card");
-    }
-    return guide("open_movement");
+    S.mi++;
+    if (movement() === "intercession") S.cardIndex = 0;
+    return guide(movement() === "intercession" ? "open_card" : "open_movement");
   }
 
   // ── Recording ──────────────────────────────────────────────────────────────
@@ -253,41 +263,50 @@
     sendAudio(blob);
   }
   function sendAudio(blob) {
-    S.busy = true; status("Transcribing");
+    var seq = ++S.seq, at = position();
+    S.busy = true; S.busyAt = Date.now(); S.pending = "stt"; status("Transcribing");
     api("/api/stt", blob, true)
       .then(function (res) {
-        S.busy = false;
+        if (res.text) { // his words are kept for the journal even if he has moved on meanwhile
+          S.history.push({ role: "blake", text: res.text, movement: MOVEMENTS[at.mi] });
+          addText("you", "You: " + res.text);
+        }
+        if (seq !== S.seq) return;
+        S.busy = false; S.pending = "";
         if (!res.text) { status(""); return; }
-        S.history.push({ role: "blake", text: res.text, movement: movement() });
-        addText("you", "You: " + res.text);
         return guide("user_turn");
       })
       .catch(function (e) {
-        S.busy = false; status("");
+        if (seq !== S.seq) return;
+        S.busy = false; S.pending = ""; status("");
         toast("Transcription failed: " + e.message + " — tap Talk twice to retry last recording");
         $("talk").ondblclick = function () { if (lastBlob) sendAudio(lastBlob); };
       });
   }
 
   // ── Movement flow ──────────────────────────────────────────────────────────
+  // A tap means "move on from what the voice is saying now". When the guide has already
+  // advanced on its own (its next opening is in flight, or queued behind the bridge it is
+  // still speaking), the tap jumps the voice forward instead of advancing a second time,
+  // which used to skip a card and leave the header a card away from the speaker.
   function advance(skipped) {
-    if (S.busy) { S.busy = false; status(""); } // allow advance as retry/unstick
+    var opening = S.pending === "open_card" || S.pending === "open_movement";
+    var stuck = S.busy && Date.now() - S.busyAt > 45000;
+    if (!stuck && ((S.busy && opening) || (!S.busy && !shownIsCurrent()))) { skipClip(); return; }
+    if (S.busy) { S.busy = false; S.pending = ""; S.seq++; status(""); } // the tap wins over a pending reply
+    audioQueue = []; skipClip(); // he is done with what is being said
     if (movement() === "intercession") {
       var card = S.ctx.cards[S.cardIndex];
       if (card && !skipped && S.cardsPrayed.indexOf(card.id) < 0) S.cardsPrayed.push(card.id);
       if (S.cardIndex + 1 < S.ctx.cards.length) {
-        S.cardIndex++; refreshHeader();
+        S.cardIndex++;
         return guide("open_card");
       }
     }
     if (movement() === "close") return finish();
     S.mi++;
-    refreshHeader();
-    if (movement() === "intercession") {
-      S.cardIndex = 0; refreshHeader();
-      return guide("open_card");
-    }
-    return guide("open_movement");
+    if (movement() === "intercession") S.cardIndex = 0;
+    return guide(movement() === "intercession" ? "open_card" : "open_movement");
   }
 
   function finish() {
@@ -347,7 +366,7 @@
       .then(function (res) {
         S.ctx = res.ctx;
         S.startAt = Date.now();
-        show("session"); refreshHeader(); acquireWakeLock();
+        show("session"); renderHeader(position()); acquireWakeLock();
         return guide("open_movement");
       })
       .catch(function (e) {
