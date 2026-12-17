@@ -70,6 +70,15 @@
     <button class="btn len" data-min="60">60 min</button>
   </div>
   <label class="chk"><input type="checkbox" id="handsfree"> Hands-free: it listens when it stops talking</label>
+  <div id="waitbox" style="display:none;margin:-8px 0 18px;">
+    <div class="sub" style="margin-bottom:8px;">When you pause, wait</div>
+    <div class="row" id="waitrow">
+      <button class="btn len" data-wait="10">10 sec</button>
+      <button class="btn len" data-wait="20">20 sec</button>
+      <button class="btn len" data-wait="40">40 sec</button>
+    </div>
+    <div class="sub" style="margin:10px 0 0;font-size:13px;">&ldquo;Amen&rdquo; or &ldquo;in Jesus&rsquo; name&rdquo; ends your turn right away. &ldquo;Next&rdquo;, or amen on its own, goes to the next card.</div>
+  </div>
   <button class="btn primary" id="startbtn">Begin</button>
 </div>
 
@@ -106,7 +115,7 @@
   // mi/cardIndex are the LOGICAL position: what the next request is about. The header shows
   // S.shown, the position of the clip the voice is speaking, so it never runs ahead of the voice.
   var S = { ctx: null, mi: 0, cardIndex: 0, shown: null, history: [], cardsPrayed: [], busy: false, busyAt: 0,
-            pending: "", seq: 0, closed: false, startAt: 0, targetMin: 30, mode: "full", handsFree: false, quiet: 0 };
+            pending: "", seq: 0, closed: false, startAt: 0, targetMin: 30, mode: "full", handsFree: false, quiet: 0, patience: 20, diag: [] };
   var rec = null, chunks = [], stream = null, lastBlob = null, wakeLock = null;
   var player = new Audio();
   // A reply arrives as several clips played in order, each with the silence to keep after it.
@@ -124,11 +133,34 @@
     if (!clip) return;
     playing = true; current = clip;
     renderHeader(clip.at); // the header changes when the voice does, not when the reply lands
+    if (held && actx && actx.state === "running") playHeld(clip); else playElement(clip);
+  }
+  function playElement(clip) {
     player.src = "data:audio/mp3;base64," + clip.b64;
-    player.play().catch(function () { if (current === clip) clipOver(); });
+    player.play().catch(function (e) { note("play failed: " + e.name); if (current === clip) clipOver(); });
+  }
+  // While the microphone stays open the voice goes through Web Audio: on iOS an <audio> element
+  // starting up takes the audio session over and can mute an open microphone. iOS also plays
+  // more quietly while a microphone is open, so this path is raised and limited.
+  var voiceOut = null, voiceSrc = null;
+  function playHeld(clip) {
+    var raw = atob(clip.b64), bytes = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    actx.decodeAudioData(bytes.buffer, function (buf) {
+      if (current !== clip) return;
+      if (!voiceOut) {
+        var lift = actx.createGain(), limit = actx.createDynamicsCompressor();
+        lift.gain.value = 1.5; limit.threshold.value = -8; limit.ratio.value = 12; limit.attack.value = 0.003; limit.release.value = 0.2;
+        lift.connect(limit); limit.connect(actx.destination); voiceOut = lift;
+      }
+      voiceSrc = actx.createBufferSource(); voiceSrc.buffer = buf; voiceSrc.connect(voiceOut);
+      voiceSrc.onended = function () { if (current === clip) clipOver(); };
+      voiceSrc.start();
+    }, function () { note("decode failed"); if (current === clip) playElement(clip); });
   }
   function hush() {
     audioQueue = []; current = null; playing = false; player.pause();
+    if (voiceSrc) { voiceSrc.onended = null; try { voiceSrc.stop(); } catch (e) {} voiceSrc = null; }
     if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; }
   }
   // Drop the rest of what is being said and go on to the next thing in the queue.
@@ -138,6 +170,9 @@
   }
 
   function $(id) { return document.getElementById(id); }
+  // What happened to the microphone and the audio on the phone, sent along with the next request.
+  function note(what) { S.diag.push(Math.round((Date.now() - (S.startAt || Date.now())) / 1000) + "s " + what); if (S.diag.length > 40) S.diag.shift(); }
+  function takeDiag() { var d = S.diag; S.diag = []; return d; }
   function show(id) {
     var s = document.querySelectorAll(".screen");
     for (var i = 0; i < s.length; i++) s[i].classList.remove("active");
@@ -203,7 +238,7 @@
     return api("/api/guide", {
       ctx: S.ctx, movement: MOVEMENTS[at.mi], cardIndex: at.cardIndex, event: event, history: S.history,
       elapsedMinutes: S.startAt ? Math.round((Date.now() - S.startAt) / 6000) / 10 : null,
-      targetMinutes: S.targetMin,
+      targetMinutes: S.targetMin, diag: takeDiag(),
     })
       .then(function (res) {
         if (seq !== S.seq) return; // Blake moved on while this was in flight; the reply is stale
@@ -249,18 +284,45 @@
   // so every recording acquires a FRESH stream and releases it when done. The
   // mic indicator should only be visible while actually recording.
   var recHandled = false;
-  function releaseStream() {
+  // Hands-free is the exception: iOS forgets its microphone permission about a minute after the
+  // last use, the guide often speaks for longer than that between turns, and with no tap behind
+  // the request it asks again every time. So there the stream opened by the Begin tap is kept for
+  // the whole session, unless the site already has standing permission (Safari's Allow), in which
+  // case a fresh one costs nothing and sounds better.
+  var held = false;
+  function releaseStream(all) {
+    if (held && !all) return;
     if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+  }
+  function openMic() {
+    var t = held && stream ? stream.getAudioTracks()[0] : null;
+    if (t && t.readyState === "live" && !t.muted) return Promise.resolve(stream);
+    if (t && t.readyState === "live") return new Promise(function (go) { // muted: give iOS a moment to hand it back
+      var timer = setTimeout(back, 1500); t.addEventListener("unmute", back);
+      function back() {
+        clearTimeout(timer); t.removeEventListener("unmute", back);
+        if (!t.muted) return go(stream);
+        note("mic stayed muted"); releaseStream(true); go(fresh());
+      }
+    });
+    if (t) { note("mic ended"); releaseStream(true); }
+    return fresh();
+  }
+  function fresh() {
+    var asked = Date.now();
+    return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
+      var ms = Date.now() - asked; if (ms > 900) note("mic took " + ms + "ms, probably asked"); // a prompt cannot be seen from here, only its delay
+      return s;
+    });
   }
   function talkUIIdle() { $("talk").textContent = "Talk"; $("talk").classList.remove("rec"); }
   function startRec() {
     hush(); // recording while TTS plays can mute the mic on iOS, and what was playing is over
     if (S.shown && !shownIsCurrent()) { var at = position(); at.spoken = true; renderHeader(at); }
     opening = true;
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
-      opening = false;
-      if (S.closed || S.busy) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
-      stream = s;
+    openMic().then(function (s) {
+      opening = false; stream = s;
+      if (S.closed || S.busy) { releaseStream(S.closed); return; }
       chunks = []; recHandled = false;
       try { rec = new MediaRecorder(s, mime() ? { mimeType: mime() } : undefined); }
       catch (e) { toast("Recorder failed: " + e.message); releaseStream(); return; }
@@ -273,7 +335,7 @@
       $("talk").textContent = "Stop"; $("talk").classList.add("rec");
       status("Listening");
       if (S.handsFree) watchSilence(s);
-    }).catch(function () { opening = false; toast("No microphone access — check Settings > Prayer > Microphone"); });
+    }).catch(function (e) { opening = false; note("mic refused: " + e.name); toast("No microphone access — check Settings > Prayer > Microphone"); });
   }
   // Throw a recording away without sending it.
   function dropRec() {
@@ -285,14 +347,21 @@
   }
 
   // ── Hands-free ─────────────────────────────────────────────────────────────
-  // When the guide stops, a soft tone sounds and the microphone opens; when Blake has been quiet
-  // for PAUSE_MS after speaking, what he prayed is sent. Speech is told from background by its
-  // bursts in the voice band, judged against the quietest recent level, because a car is loud but
-  // steady and mostly low.
-  // When no speech is told apart, the recording is transcribed anyway, so a noisy car costs him a
-  // wait and never his words. Only if no words come back was it silence: it moves on once, and a
-  // second silence in a row waits for a tap, so a forgotten phone never prays through the list.
-  var PAUSE_MS = 4500, NOTHING_MS = 45000, LISTEN_NOTHING_MS = 120000, LONGEST_MS = 480000;
+  // When the guide stops, a soft tone sounds and the microphone opens. Knowing when Blake has
+  // finished is the hard part, because he thinks in silence in the middle of a prayer. So a pause
+  // does not end his turn, it starts a check: what he has said so far is transcribed while the
+  // microphone stays open. If it ends the way a prayer ends, or asks to move on, the turn is over
+  // at once. If not, he has all the time he chose (S.patience) to go on.
+  // Speech is told from background by its bursts in the voice band, judged against the quietest
+  // recent level, because a car is loud but steady and mostly low. The words decide in the end:
+  // "speech" that adds no words was noise, and a recording is never thrown away unheard.
+  // If he says nothing it moves on once; a second silence in a row waits for a tap, so a
+  // forgotten phone never prays through the list alone.
+  var CHECK_MS = 2500, LONGEST_MS = 900000;
+  var ENDS = /(\bamen|\b(in )?(jesus['\u2019]?s?|christ['\u2019]?s?) (holy |precious |mighty )?name( i pray| we pray)?|\bin your (holy |precious |mighty )?name( i pray| we pray)?|\bin the name of jesus)[\s.,!?]*$/i;
+  var GO_ON = /(\bnext (card|one)|\b(let['\u2019]?s|ready to|can we|we can) (move|go) on( to the next)?)( please| now)?[\s.,!?]*$/i;
+  function sameWords(a, b) { return a.toLowerCase().replace(/[^a-z0-9]+/g, "") === b.toLowerCase().replace(/[^a-z0-9]+/g, ""); }
+  function prayedHere() { return S.history.some(function (t) { return t.role === "blake" && t.movement === movement() && (t.card || 0) === S.cardIndex; }); }
   var actx = null, watch = null, opening = false;
   function wakeAudio() { // must run inside a tap
     try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state !== "running") actx.resume(); }
@@ -315,23 +384,55 @@
   function stopWatch() { if (watch) { clearInterval(watch.timer); try { watch.src.disconnect(); } catch (e) {} watch = null; } }
   function watchSilence(s) {
     stopWatch();
-    if (!actx || actx.state !== "running") { toast("Tap when you have finished"); return; }
+    if (!actx || actx.state !== "running") { note("no meter: " + (actx ? actx.state : "none")); toast("Tap when you have finished"); return; }
     var src = actx.createMediaStreamSource(s), an = actx.createAnalyser(), buf = new Float32Array(2048);
     var low = actx.createBiquadFilter(), high = actx.createBiquadFilter();
     low.type = "highpass"; low.frequency.value = 250; high.type = "lowpass"; high.frequency.value = 3400;
     an.fftSize = 2048; src.connect(low); low.connect(high); high.connect(an);
-    var levels = [], hits = [], heard = false, began = Date.now(), last = began;
-    var nothing = movement() === "listen" ? LISTEN_NOTHING_MS : NOTHING_MS;
-    watch = { src: src, timer: setInterval(function () {
+    var levels = [], hits = [], heard = false, began = Date.now(), last = began, peak = 0;
+    var checking = false, checked = 0, words = "", wordsAt = began, patience = S.patience * 1000;
+    // Silent before he has prayed here, he is gathering himself; silent afterwards, he is done.
+    var nothing = movement() === "listen" ? 120000 : prayedHere() ? 45000 : 90000;
+    var me = watch = { src: src, timer: setInterval(function () {
       an.getFloatTimeDomainData(buf);
       var sum = 0; for (var i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
       var level = Math.sqrt(sum / buf.length), now = Date.now();
+      peak = Math.max(peak, level);
+      if (held && peak < 1e-7 && now - began > 3000 && !S.reopened) { // an open microphone that hears nothing at all is dead
+        S.reopened = true; // once: each reopening may ask him
+        note("mic silent, reopening"); dropRec(); releaseStream(true); startRec(); return;
+      }
       levels.push(level); if (levels.length > 80) levels.shift(); // the last 8 seconds
       var floor = levels.slice().sort(function (a, b) { return a - b; })[Math.floor(levels.length * 0.15)];
       hits.push(level > Math.max(0.003, floor * 1.5) ? 1 : 0); if (hits.length > 12) hits.shift();
       if (hits.reduce(function (a, b) { return a + b; }, 0) >= 4) { last = now; heard = true; }
-      if ((heard && now - last > PAUSE_MS) || (!heard && now - began > nothing) || now - began > LONGEST_MS) stopRec();
+      if (heard && !checking && checked !== last && now - last > CHECK_MS) {
+        checking = true; checked = last;
+        soFar(function (text) {
+          checking = false;
+          if (watch !== me || text === null) return;
+          if (!text) { if (!words && checked === last) heard = false; return; }
+          if (!sameWords(text, words)) { words = text; wordsAt = checked; }
+          if (checked === last && (ENDS.test(text) || GO_ON.test(text))) take(text);
+        });
+      }
+      var known = words && checked === last && !checking;
+      if (heard && now - (known ? wordsAt : last) > patience) { if (known) take(words); else if (!checking) stopRec(); }
+      else if ((!heard && now - began > nothing) || now - began > LONGEST_MS) stopRec();
     }, 100) };
+  }
+  // The recording up to now, transcribed without stopping it. null = could not be read.
+  function soFar(done) {
+    try { if (rec.requestData) rec.requestData(); } catch (e) {}
+    setTimeout(function () {
+      api("/api/stt", new Blob(chunks, { type: (rec && rec.mimeType) || "audio/mp4" }), true)
+        .then(function (res) { done(res.text || ""); }, function (e) { note("check failed: " + e.message.slice(0, 60)); done(null); });
+    }, 150);
+  }
+  // The words are already here: close the recording and use them.
+  function take(text) {
+    var at = position(), seq = ++S.seq;
+    dropRec(); deliver(text, at, seq);
   }
   function stopRec() {
     stopWatch();
@@ -358,29 +459,30 @@
     }
     sendAudio(blob);
   }
+  function deliver(text, at, seq) {
+    var go = text ? command(text) : null;
+    if (text && !go) { // his words are kept for the journal even if he has moved on meanwhile
+      S.history.push({ role: "blake", text: text, movement: MOVEMENTS[at.mi], card: at.cardIndex });
+      addText("you", "You: " + text);
+    }
+    if (seq !== S.seq) return;
+    S.busy = false; S.pending = "";
+    if (!text) {
+      status("");
+      if (!S.handsFree) return;
+      if (++S.quiet < 2) return advance();
+      S.quiet = 0; status("Tap Talk when you are ready");
+      return;
+    }
+    S.quiet = 0;
+    if (go) { status(""); return go(); }
+    return guide("user_turn");
+  }
   function sendAudio(blob, again) {
     var seq = ++S.seq, at = position();
     S.busy = true; S.busyAt = Date.now(); S.pending = "stt"; status("Transcribing");
     api("/api/stt", blob, true)
-      .then(function (res) {
-        var go = res.text ? command(res.text) : null;
-        if (res.text && !go) { // his words are kept for the journal even if he has moved on meanwhile
-          S.history.push({ role: "blake", text: res.text, movement: MOVEMENTS[at.mi], card: at.cardIndex });
-          addText("you", "You: " + res.text);
-        }
-        if (seq !== S.seq) return;
-        S.busy = false; S.pending = "";
-        if (!res.text) {
-          status("");
-          if (!S.handsFree) return;
-          if (++S.quiet < 2) return advance();
-          S.quiet = 0; status("Tap Talk when you are ready");
-          return;
-        }
-        S.quiet = 0;
-        if (go) { status(""); return go(); }
-        return guide("user_turn");
-      })
+      .then(function (res) { return deliver(res.text, at, seq); })
       .catch(function (e) {
         if (seq !== S.seq) return;
         if (!again) return sendAudio(blob, true);
@@ -424,21 +526,25 @@
     return guide("open");
   }
 
-  // Plain commands skip the round trip to the guide and stay out of the journal.
+  // Plain commands skip the round trip to the guide and stay out of the journal. On a prayer card
+  // "amen" with nothing else says he is finished with it; in the Word it is left to the guide,
+  // which reads the next portion.
   function command(text) {
-    var t = text.toLowerCase().replace(/[^a-z ]/g, "").replace(/^(ok|okay|yes|lets|let us|can we|could we|please|just) /g, "").replace(/ (please|now)$/g, "").replace(/ (please|now)$/g, "").trim();
-    if (/^(move on|next|next card|next one|skip|skip this|skip it|skip this one|keep going)$/.test(t)) return function () { advance(); };
-    if (/^(skip|go|move on|move|jump)( straight)? to (the )?(prayer cards|cards|intercession)$/.test(t) && MOVEMENTS.indexOf("intercession") > S.mi) return function () { jumpTo("intercession"); };
-    return null;
+    var t = text.toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+    for (var i = 0; i < 3; i++) t = t.replace(/^(ok|okay|yes|yeah|lets|let s|let us|can we|could we|please|just|all right|alright|and) /, "").replace(/ (please|now|lord|then)$/, "");
+    if (/^((go|move|skip)( on)?( straight)?|on) to (the )?(prayer cards|cards|intercession)$/.test(t) && MOVEMENTS.indexOf("intercession") > S.mi) return function () { jumpTo("intercession"); };
+    var onward = /^(move on|keep going|skip( this)?( one| card)?|skip it)$/.test(t) ||
+      (movement() !== "word" && /^(amen( amen)?|next( one| card)?|((go|move)( on)?|on) to (the )?next( one| card)?)$/.test(t));
+    return onward ? function () { advance(); } : null;
   }
 
   function finish() {
     if (S.closed) return;
-    dropRec();
+    dropRec(); releaseStream(true);
     S.closed = true;
     status("Writing your journal");
     $("controls").style.opacity = "0.4";
-    api("/api/close", { ctx: S.ctx, history: S.history, cardsPrayed: S.cardsPrayed })
+    api("/api/close", { ctx: S.ctx, history: S.history, cardsPrayed: S.cardsPrayed, diag: takeDiag() })
       .then(function (res) {
         show("done");
         var d = $("donebox");
@@ -484,10 +590,13 @@
     // unlock audio inside this user gesture
     player.src = "data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//tQAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAACAAABhgC7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7v///////////////////////////////////////////8AAAAATGF2YzU4LjEzAAAAAAAAAAAAAAAAJAAAAAAAAAAAAYYoRBqpAAAAAAD/+xDEAAPAAAGkAAAAIAAANIAAAARMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV";
     player.play().catch(function () {});
-    // Probe for mic permission now (prompt at a convenient moment), then release
-    // immediately — each recording acquires its own fresh stream (iOS requirement).
+    // Ask for the microphone now, inside the tap. By tap each recording then opens its own stream
+    // and closes it; hands-free keeps this one (see releaseStream) unless permission is standing.
+    held = S.handsFree && standing !== "granted";
+    try { if (held && navigator.audioSession) navigator.audioSession.type = "play-and-record"; } catch (e) {}
+    note("permission " + standing + ", " + (S.handsFree ? "hands-free" : "tap") + (held ? ", mic held" : "") + ", wait " + S.patience + (navigator.standalone ? ", home screen" : ", browser"));
     navigator.mediaDevices.getUserMedia({ audio: true })
-      .then(function (s) { s.getTracks().forEach(function (t) { t.stop(); }); })
+      .then(function (s) { if (held) stream = s; else s.getTracks().forEach(function (t) { t.stop(); }); })
       .catch(function () { toast("Microphone permission needed to talk — you can still listen"); })
       .then(function () { return api("/api/start", { targetMinutes: S.targetMin, mode: S.mode }); })
       .then(function (res) {
@@ -511,6 +620,10 @@
   };
   $("advancebtn").onclick = function () { acquireWakeLock(); if (rec && rec.state === "recording") stopRec(); else advance(); };
   $("skipbtn").onclick = function () { acquireWakeLock(); if (rec && rec.state === "recording") { dropRec(); advance(); } else advance(); };
+  // Read before anything asks: "granted" here means the site has standing permission.
+  var standing = "unknown";
+  try { navigator.permissions.query({ name: "microphone" }).then(function (p) { standing = p.state; }, function () {}); } catch (e) {}
+
   $("cardslink").onclick = function () { jumpTo("intercession"); };
   $("endlink").onclick = function () { jumpTo("close"); };
 
@@ -524,9 +637,13 @@
   // Hands-free is remembered per kind of session, and starts on for intercession (the car).
   function remembered() { var v = localStorage.getItem("handsfree-" + S.mode); return v === null ? S.mode === "pray" : v === "1"; }
   choose("lenrow", function (b) { S.targetMin = parseInt(b.getAttribute("data-min"), 10); });
-  choose("moderow", function (b) { S.mode = b.getAttribute("data-mode"); $("handsfree").checked = remembered(); });
-  $("handsfree").onchange = function () { localStorage.setItem("handsfree-" + S.mode, this.checked ? "1" : "0"); };
-  $("handsfree").checked = remembered();
+  function showWait() { $("waitbox").style.display = $("handsfree").checked ? "" : "none"; }
+  choose("moderow", function (b) { S.mode = b.getAttribute("data-mode"); $("handsfree").checked = remembered(); showWait(); });
+  $("handsfree").onchange = function () { localStorage.setItem("handsfree-" + S.mode, this.checked ? "1" : "0"); showWait(); };
+  $("handsfree").checked = remembered(); showWait();
+  choose("waitrow", function (b) { S.patience = parseInt(b.getAttribute("data-wait"), 10); localStorage.setItem("patience", S.patience); });
+  S.patience = parseInt(localStorage.getItem("patience"), 10) || 20;
+  $("waitrow").querySelector('[data-wait="' + S.patience + '"]').classList.add("sel");
 
   var saved = localStorage.getItem("prayerToken");
   if (saved) { $("token").value = saved; $("token").style.display = "none"; }
