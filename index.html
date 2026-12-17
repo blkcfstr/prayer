@@ -43,7 +43,10 @@
   @keyframes pulse { 50% { transform:scale(1.05); } }
   .row { display:flex; gap:10px; }
   .row .btn { flex:1; margin-bottom:0; padding:13px; font-size:16px; }
-  #endlink { text-align:center; color:#4d5666; font-size:13px; margin-top:10px; text-decoration:underline; }
+  .links { display:flex; justify-content:center; gap:28px; margin-top:12px; }
+  .links span { color:#6f7a8c; font-size:14px; text-decoration:underline; padding:4px; }
+  #voicename { text-align:center; color:#4d5666; font-size:12px; min-height:16px; margin-top:6px; }
+  label.chk input { width:20px; height:20px; accent-color:var(--accent); }
   #donebox { margin-top:60px; text-align:center; }
   #donebox a { color:var(--accent); }
   #toast { position:fixed; left:16px; right:16px; bottom:30px; background:#3a2c2a; color:#f0d9d5;
@@ -54,13 +57,19 @@
 
 <div id="setup" class="screen active">
   <h1>Prayer</h1>
-  <div class="sub" id="setupsub">Morning prayer walk</div>
+  <div class="sub" id="setupsub"></div>
   <input type="password" id="token" placeholder="App token" autocomplete="current-password">
-  <div class="row" id="lenrow" style="margin:4px 0 20px;">
-    <button class="btn len sel" data-min="30">30 min</button>
-    <button class="btn len" data-min="45">45 min</button>
+  <div class="row" id="moderow" style="margin:4px 0 10px;">
+    <button class="btn len sel" data-mode="full">Full session</button>
+    <button class="btn len" data-mode="pray">Just intercession</button>
+  </div>
+  <div class="row" id="lenrow" style="margin:0 0 14px;">
+    <button class="btn len" data-min="15">15</button>
+    <button class="btn len sel" data-min="30">30</button>
+    <button class="btn len" data-min="45">45</button>
     <button class="btn len" data-min="60">60 min</button>
   </div>
+  <label class="chk"><input type="checkbox" id="handsfree"> Hands-free: it listens when it stops talking</label>
   <button class="btn primary" id="startbtn">Begin</button>
 </div>
 
@@ -75,7 +84,8 @@
       <button class="btn" id="skipbtn">Skip</button>
       <button class="btn" id="advancebtn">Move on</button>
     </div>
-    <div id="endlink">End session now</div>
+    <div class="links"><span id="cardslink">Go to the cards</span><span id="endlink">Finish</span></div>
+    <div id="voicename"></div>
   </div>
 </div>
 
@@ -89,28 +99,43 @@
 <script>
 (function () {
   var API_BASE = "https://azdhfcmvbiprgzjzwecz.supabase.co/functions/v1/prayer";
-  // Five movements since 2026-11-08: Worship & Thanksgiving folded away with the prompt trim.
-  var MOVEMENTS = ["centering", "word", "intercession", "listen", "close"];
+  // Two kinds of session (2026-12-16): the full one, and intercession alone.
+  var PLANS = { full: ["centering", "word", "intercession", "listen", "close"], pray: ["intercession", "close"] };
+  var MOVEMENTS = PLANS.full;
   var LABELS = { centering: "Centering", word: "The Word", intercession: "Intercession", listen: "Listen", close: "Close" };
   // mi/cardIndex are the LOGICAL position: what the next request is about. The header shows
   // S.shown, the position of the clip the voice is speaking, so it never runs ahead of the voice.
   var S = { ctx: null, mi: 0, cardIndex: 0, shown: null, history: [], cardsPrayed: [], busy: false, busyAt: 0,
-            pending: "", seq: 0, closed: false, startAt: 0, targetMin: 30 };
+            pending: "", seq: 0, closed: false, startAt: 0, targetMin: 30, mode: "full", handsFree: false, quiet: 0 };
   var rec = null, chunks = [], stream = null, lastBlob = null, wakeLock = null;
   var player = new Audio();
-  var audioQueue = [], playing = false;
-  player.addEventListener("ended", function () { playing = false; playNext(); });
-  player.addEventListener("error", function () { playing = false; playNext(); });
+  // A reply arrives as several clips played in order, each with the silence to keep after it.
+  var audioQueue = [], playing = false, current = null, quietTimer = null;
+  function clipOver() {
+    var wait = current ? (current.after || 0) * 1000 : 0;
+    current = null;
+    quietTimer = setTimeout(function () { quietTimer = null; playing = false; playNext(); listenIfIdle(); }, wait);
+  }
+  player.addEventListener("ended", function () { if (current) clipOver(); });
+  player.addEventListener("error", function () { if (current) clipOver(); });
   function playNext() {
     if (playing) return;
     var clip = audioQueue.shift();
     if (!clip) return;
-    playing = true;
+    playing = true; current = clip;
     renderHeader(clip.at); // the header changes when the voice does, not when the reply lands
     player.src = "data:audio/mp3;base64," + clip.b64;
-    player.play().catch(function () { playing = false; });
+    player.play().catch(function () { if (current === clip) clipOver(); });
   }
-  function skipClip() { player.pause(); playing = false; playNext(); }
+  function hush() {
+    audioQueue = []; current = null; playing = false; player.pause();
+    if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; }
+  }
+  // Drop the rest of what is being said and go on to the next thing in the queue.
+  function skipClip() {
+    var at = S.shown, rest = audioQueue.filter(function (c) { return !at || c.at.mi !== at.mi || c.at.cardIndex !== at.cardIndex; });
+    hush(); audioQueue = rest; playNext();
+  }
 
   function $(id) { return document.getElementById(id); }
   function show(id) {
@@ -140,6 +165,11 @@
   function renderHeader(at) {
     S.shown = at;
     var m = MOVEMENTS[at.mi];
+    // A card counts as prayed once it has been opened aloud, and only then: this list is what
+    // the server stamps at the end, so a card never reached stays at the front of the queue.
+    var open = m === "intercession" && S.ctx.cards[at.cardIndex];
+    if (open && at.spoken && S.cardsPrayed.indexOf(open.id) < 0) S.cardsPrayed.push(open.id);
+    $("cardslink").style.display = MOVEMENTS.indexOf("intercession") > at.mi ? "" : "none";
     $("movement").textContent = LABELS[m] || "";
     var c = "";
     if (m === "intercession" && S.ctx.cards[at.cardIndex]) {
@@ -160,13 +190,14 @@
     });
   }
 
-  function playAudio(b64, at) {
-    if (!b64) { renderHeader(at); return; }
-    audioQueue.push({ b64: b64, at: at });
+  function playAudio(clips, at) {
+    at.spoken = true;
+    if (!clips || !clips.length) { renderHeader(at); return; }
+    clips.forEach(function (c) { audioQueue.push({ b64: c.b64, after: c.after, at: at }); });
     playNext();
   }
 
-  function guide(event) {
+  function guide(event, again) {
     var at = position(), seq = ++S.seq;
     S.busy = true; S.busyAt = Date.now(); S.pending = event; status("Thinking");
     return api("/api/guide", {
@@ -176,14 +207,16 @@
     })
       .then(function (res) {
         if (seq !== S.seq) return; // Blake moved on while this was in flight; the reply is stale
-        S.history.push({ role: "guide", text: res.text, movement: MOVEMENTS[at.mi] });
+        S.history.push({ role: "guide", text: res.text, movement: MOVEMENTS[at.mi], card: at.cardIndex });
         addText(null, res.text);
         playAudio(res.audio, at);
         S.busy = false; S.pending = ""; status("");
         if (res.advance) handleAdvance(res.advance);
+        else listenIfIdle(); // a reply with nothing to play; otherwise the last clip does this
       })
       .catch(function (e) {
         if (seq !== S.seq) return;
+        if (!again) return guide(event, true); // once, by itself: he may not be able to tap
         S.busy = false; S.pending = ""; status(""); toast("Guide error: " + e.message + " — tap Move on to retry");
       });
   }
@@ -192,17 +225,16 @@
   // the next beat's opening is fetched and queued behind it.
   function handleAdvance(kind) {
     if (movement() === "close") return finish();
+    if (MOVEMENTS.indexOf(kind) > S.mi) { S.mi = MOVEMENTS.indexOf(kind); S.cardIndex = 0; return guide("open"); }
     if (movement() === "intercession") {
-      var card = S.ctx.cards[S.cardIndex];
-      if (card && S.cardsPrayed.indexOf(card.id) < 0) S.cardsPrayed.push(card.id);
       if (kind === "card" && S.cardIndex + 1 < S.ctx.cards.length) {
         S.cardIndex++;
-        return guide("open_card");
+        return guide("open");
       }
     }
     S.mi++;
     if (movement() === "intercession") S.cardIndex = 0;
-    return guide(movement() === "intercession" ? "open_card" : "open_movement");
+    return guide("open");
   }
 
   // ── Recording ──────────────────────────────────────────────────────────────
@@ -222,8 +254,12 @@
   }
   function talkUIIdle() { $("talk").textContent = "Talk"; $("talk").classList.remove("rec"); }
   function startRec() {
-    player.pause(); // recording while TTS plays can mute the mic on iOS
+    hush(); // recording while TTS plays can mute the mic on iOS, and what was playing is over
+    if (S.shown && !shownIsCurrent()) { var at = position(); at.spoken = true; renderHeader(at); }
+    opening = true;
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
+      opening = false;
+      if (S.closed || S.busy) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
       stream = s;
       chunks = []; recHandled = false;
       try { rec = new MediaRecorder(s, mime() ? { mimeType: mime() } : undefined); }
@@ -236,9 +272,69 @@
       rec.start(500); // timeslice: collect chunks during recording, not only at stop
       $("talk").textContent = "Stop"; $("talk").classList.add("rec");
       status("Listening");
-    }).catch(function () { toast("No microphone access — check Settings > Prayer > Microphone"); });
+      if (S.handsFree) watchSilence(s);
+    }).catch(function () { opening = false; toast("No microphone access — check Settings > Prayer > Microphone"); });
+  }
+  // Throw a recording away without sending it.
+  function dropRec() {
+    stopWatch();
+    if (!rec || rec.state === "inactive") { releaseStream(); return; }
+    recHandled = true; rec.onstop = null; chunks = [];
+    try { rec.stop(); } catch (e) {}
+    talkUIIdle(); releaseStream(); status("");
+  }
+
+  // ── Hands-free ─────────────────────────────────────────────────────────────
+  // When the guide stops, a soft tone sounds and the microphone opens; when Blake has been quiet
+  // for PAUSE_MS after speaking, what he prayed is sent. Speech is told from background by its
+  // bursts in the voice band, judged against the quietest recent level, because a car is loud but
+  // steady and mostly low.
+  // When no speech is told apart, the recording is transcribed anyway, so a noisy car costs him a
+  // wait and never his words. Only if no words come back was it silence: it moves on once, and a
+  // second silence in a row waits for a tap, so a forgotten phone never prays through the list.
+  var PAUSE_MS = 4500, NOTHING_MS = 45000, LISTEN_NOTHING_MS = 120000, LONGEST_MS = 480000;
+  var actx = null, watch = null, opening = false;
+  function wakeAudio() { // must run inside a tap
+    try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state !== "running") actx.resume(); }
+    catch (e) { actx = null; }
+  }
+  function tone() {
+    if (!actx || actx.state !== "running") return;
+    var o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime;
+    o.frequency.value = 523; g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.12, t + 0.03); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
+    o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + 0.4);
+  }
+  function listenIfIdle() {
+    if (!S.handsFree || S.closed || S.busy || playing || opening || audioQueue.length || !S.ctx) return;
+    if (rec && rec.state === "recording") return;
+    if (movement() === "close") return;
+    if (actx && actx.state !== "running") actx.resume();
+    opening = true; tone();
+    setTimeout(function () { opening = false; if (!S.busy && !playing && !S.closed) startRec(); }, 420);
+  }
+  function stopWatch() { if (watch) { clearInterval(watch.timer); try { watch.src.disconnect(); } catch (e) {} watch = null; } }
+  function watchSilence(s) {
+    stopWatch();
+    if (!actx || actx.state !== "running") { toast("Tap when you have finished"); return; }
+    var src = actx.createMediaStreamSource(s), an = actx.createAnalyser(), buf = new Float32Array(2048);
+    var low = actx.createBiquadFilter(), high = actx.createBiquadFilter();
+    low.type = "highpass"; low.frequency.value = 250; high.type = "lowpass"; high.frequency.value = 3400;
+    an.fftSize = 2048; src.connect(low); low.connect(high); high.connect(an);
+    var levels = [], hits = [], heard = false, began = Date.now(), last = began;
+    var nothing = movement() === "listen" ? LISTEN_NOTHING_MS : NOTHING_MS;
+    watch = { src: src, timer: setInterval(function () {
+      an.getFloatTimeDomainData(buf);
+      var sum = 0; for (var i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      var level = Math.sqrt(sum / buf.length), now = Date.now();
+      levels.push(level); if (levels.length > 80) levels.shift(); // the last 8 seconds
+      var floor = levels.slice().sort(function (a, b) { return a - b; })[Math.floor(levels.length * 0.15)];
+      hits.push(level > Math.max(0.003, floor * 1.5) ? 1 : 0); if (hits.length > 12) hits.shift();
+      if (hits.reduce(function (a, b) { return a + b; }, 0) >= 4) { last = now; heard = true; }
+      if ((heard && now - last > PAUSE_MS) || (!heard && now - began > nothing) || now - began > LONGEST_MS) stopRec();
+    }, 100) };
   }
   function stopRec() {
+    stopWatch();
     if (rec && rec.state !== "inactive") rec.stop();
     talkUIIdle();
     // Watchdog: iOS occasionally never fires onstop. Salvage the chunks we have.
@@ -262,22 +358,32 @@
     }
     sendAudio(blob);
   }
-  function sendAudio(blob) {
+  function sendAudio(blob, again) {
     var seq = ++S.seq, at = position();
     S.busy = true; S.busyAt = Date.now(); S.pending = "stt"; status("Transcribing");
     api("/api/stt", blob, true)
       .then(function (res) {
-        if (res.text) { // his words are kept for the journal even if he has moved on meanwhile
-          S.history.push({ role: "blake", text: res.text, movement: MOVEMENTS[at.mi] });
+        var go = res.text ? command(res.text) : null;
+        if (res.text && !go) { // his words are kept for the journal even if he has moved on meanwhile
+          S.history.push({ role: "blake", text: res.text, movement: MOVEMENTS[at.mi], card: at.cardIndex });
           addText("you", "You: " + res.text);
         }
         if (seq !== S.seq) return;
         S.busy = false; S.pending = "";
-        if (!res.text) { status(""); return; }
+        if (!res.text) {
+          status("");
+          if (!S.handsFree) return;
+          if (++S.quiet < 2) return advance();
+          S.quiet = 0; status("Tap Talk when you are ready");
+          return;
+        }
+        S.quiet = 0;
+        if (go) { status(""); return go(); }
         return guide("user_turn");
       })
       .catch(function (e) {
         if (seq !== S.seq) return;
+        if (!again) return sendAudio(blob, true);
         S.busy = false; S.pending = ""; status("");
         toast("Transcription failed: " + e.message + " — tap Talk twice to retry last recording");
         $("talk").ondblclick = function () { if (lastBlob) sendAudio(lastBlob); };
@@ -289,28 +395,46 @@
   // advanced on its own (its next opening is in flight, or queued behind the bridge it is
   // still speaking), the tap jumps the voice forward instead of advancing a second time,
   // which used to skip a card and leave the header a card away from the speaker.
-  function advance(skipped) {
-    var opening = S.pending === "open_card" || S.pending === "open_movement";
-    var stuck = S.busy && Date.now() - S.busyAt > 45000;
-    if (!stuck && ((S.busy && opening) || (!S.busy && !shownIsCurrent()))) { skipClip(); return; }
+  function advance() {
+    var onItsWay = S.pending === "open";
+    var stuck = S.busy && Date.now() - S.busyAt > 60000;
+    if (!stuck && ((S.busy && onItsWay) || (!S.busy && !shownIsCurrent()))) { skipClip(); return; }
     if (S.busy) { S.busy = false; S.pending = ""; S.seq++; status(""); } // the tap wins over a pending reply
-    audioQueue = []; skipClip(); // he is done with what is being said
+    hush(); // he is done with what is being said
     if (movement() === "intercession") {
-      var card = S.ctx.cards[S.cardIndex];
-      if (card && !skipped && S.cardsPrayed.indexOf(card.id) < 0) S.cardsPrayed.push(card.id);
       if (S.cardIndex + 1 < S.ctx.cards.length) {
         S.cardIndex++;
-        return guide("open_card");
+        return guide("open");
       }
     }
     if (movement() === "close") return finish();
     S.mi++;
     if (movement() === "intercession") S.cardIndex = 0;
-    return guide(movement() === "intercession" ? "open_card" : "open_movement");
+    return guide("open");
+  }
+
+  // Straight to a later movement, by tap or by voice. Finish goes through the Close first, so a
+  // session always ends with its blessing; a second tap on Finish ends it there and then.
+  function jumpTo(name) {
+    var i = MOVEMENTS.indexOf(name);
+    if (i <= S.mi) return name === "close" ? finish() : undefined;
+    S.seq++; S.busy = false; S.pending = ""; status("");
+    dropRec(); hush();
+    S.mi = i; S.cardIndex = 0;
+    return guide("open");
+  }
+
+  // Plain commands skip the round trip to the guide and stay out of the journal.
+  function command(text) {
+    var t = text.toLowerCase().replace(/[^a-z ]/g, "").replace(/^(ok|okay|yes|lets|let us|can we|could we|please|just) /g, "").replace(/ (please|now)$/g, "").replace(/ (please|now)$/g, "").trim();
+    if (/^(move on|next|next card|next one|skip|skip this|skip it|skip this one|keep going)$/.test(t)) return function () { advance(); };
+    if (/^(skip|go|move on|move|jump)( straight)? to (the )?(prayer cards|cards|intercession)$/.test(t) && MOVEMENTS.indexOf("intercession") > S.mi) return function () { jumpTo("intercession"); };
+    return null;
   }
 
   function finish() {
     if (S.closed) return;
+    dropRec();
     S.closed = true;
     status("Writing your journal");
     $("controls").style.opacity = "0.4";
@@ -320,8 +444,9 @@
         var d = $("donebox");
         d.innerHTML = "";
         var p = document.createElement("p"); p.textContent = res.title; d.appendChild(p);
-        var a = document.createElement("a"); a.href = res.url; a.textContent = "Open journal in Notion"; d.appendChild(a);
         if (wakeLock) { try { wakeLock.release(); } catch (e) {} }
+        if (!res.url) return;
+        var a = document.createElement("a"); a.href = res.url; a.textContent = "Open journal in Notion"; d.appendChild(a);
       })
       .catch(function (e) {
         S.closed = false; $("controls").style.opacity = "1"; status("");
@@ -352,6 +477,8 @@
     var token = $("token").value.trim() || localStorage.getItem("prayerToken") || "";
     if (!token) { toast("Enter the app token"); return; }
     acquireWakeLock(); // inside the tap gesture, before any async work
+    S.handsFree = $("handsfree").checked; wakeAudio();
+    MOVEMENTS = PLANS[S.mode];
     localStorage.setItem("prayerToken", token);
     $("startbtn").disabled = true; $("startbtn").textContent = "Preparing…";
     // unlock audio inside this user gesture
@@ -362,39 +489,47 @@
     navigator.mediaDevices.getUserMedia({ audio: true })
       .then(function (s) { s.getTracks().forEach(function (t) { t.stop(); }); })
       .catch(function () { toast("Microphone permission needed to talk — you can still listen"); })
-      .then(function () { return api("/api/start", { targetMinutes: S.targetMin }); })
+      .then(function () { return api("/api/start", { targetMinutes: S.targetMin, mode: S.mode }); })
       .then(function (res) {
         S.ctx = res.ctx;
         S.startAt = Date.now();
+        $("voicename").textContent = S.ctx.speaker ? "Voice: " + S.ctx.speaker.name : "";
         show("session"); renderHeader(position()); acquireWakeLock();
-        return guide("open_movement");
+        return guide("open");
       })
       .catch(function (e) {
         $("startbtn").disabled = false; $("startbtn").textContent = "Begin";
+        $("token").style.display = ""; // a wrong token is the one thing he can fix here
         toast("Could not start: " + e.message);
       });
   };
 
   $("talk").onclick = function () {
-    acquireWakeLock();
+    acquireWakeLock(); wakeAudio();
     if (S.busy) return;
     if (rec && rec.state === "recording") stopRec(); else startRec();
   };
-  $("advancebtn").onclick = function () { acquireWakeLock(); if (rec && rec.state === "recording") stopRec(); else advance(false); };
-  $("skipbtn").onclick = function () { acquireWakeLock(); if (rec && rec.state === "recording") { recHandled = true; rec.onstop = null; chunks = []; stopRec(); releaseStream(); status(""); } else advance(true); };
-  $("endlink").onclick = function () { if (confirm("End the session and write the journal?")) finish(); };
+  $("advancebtn").onclick = function () { acquireWakeLock(); if (rec && rec.state === "recording") stopRec(); else advance(); };
+  $("skipbtn").onclick = function () { acquireWakeLock(); if (rec && rec.state === "recording") { dropRec(); advance(); } else advance(); };
+  $("cardslink").onclick = function () { jumpTo("intercession"); };
+  $("endlink").onclick = function () { jumpTo("close"); };
 
-  var lenBtns = document.querySelectorAll(".btn.len");
-  for (var li = 0; li < lenBtns.length; li++) {
-    lenBtns[li].onclick = function () {
-      for (var j = 0; j < lenBtns.length; j++) lenBtns[j].classList.remove("sel");
-      this.classList.add("sel");
-      S.targetMin = parseInt(this.getAttribute("data-min"), 10);
+  function choose(row, pick) {
+    var bs = $(row).querySelectorAll(".btn");
+    for (var i = 0; i < bs.length; i++) bs[i].onclick = function () {
+      for (var j = 0; j < bs.length; j++) bs[j].classList.remove("sel");
+      this.classList.add("sel"); pick(this);
     };
   }
+  // Hands-free is remembered per kind of session, and starts on for intercession (the car).
+  function remembered() { var v = localStorage.getItem("handsfree-" + S.mode); return v === null ? S.mode === "pray" : v === "1"; }
+  choose("lenrow", function (b) { S.targetMin = parseInt(b.getAttribute("data-min"), 10); });
+  choose("moderow", function (b) { S.mode = b.getAttribute("data-mode"); $("handsfree").checked = remembered(); });
+  $("handsfree").onchange = function () { localStorage.setItem("handsfree-" + S.mode, this.checked ? "1" : "0"); };
+  $("handsfree").checked = remembered();
 
   var saved = localStorage.getItem("prayerToken");
-  if (saved) { $("token").value = saved; $("setupsub").textContent = "Morning prayer walk — token saved"; }
+  if (saved) { $("token").value = saved; $("token").style.display = "none"; }
 })();
 </script>
 </body>
